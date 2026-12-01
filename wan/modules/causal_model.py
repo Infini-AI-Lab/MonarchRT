@@ -16,7 +16,7 @@ import torch
 import math
 import torch.distributed as dist
 from flashinfer.norm import rmsnorm
-from .monarch_attn import monarch_attn, monarch_attn_with_kv_cache
+from monarch_rt import monarch_attn, monarch_attn_with_kv_cache
 from .model import build_cos_sin_cache_3d, apply_rope_video_tokens
 
 
@@ -83,7 +83,7 @@ class CausalWanSelfAttention(nn.Module):
 
         # query, key, value function
         def qkv_fn(x):
-            if torch.is_grad_enabled() or x.requires_grad:
+            if torch.is_grad_enabled() or x.requires_grad or not self.qk_norm:
                 q = self.norm_q(self.q(x)).view(b, s, n, d)
                 k = self.norm_k(self.k(x)).view(b, s, n, d)
             else:
@@ -107,7 +107,7 @@ class CausalWanSelfAttention(nn.Module):
                     self.monarch_w_reduce,
                     frame_height,
                     frame_width,
-                    self.monarch_num_iters,
+                    num_iters=self.monarch_num_iters,
                     block_causal_size=self.num_frame_per_block*frame_height*frame_width,
                 )
             else:
@@ -136,7 +136,7 @@ class CausalWanSelfAttention(nn.Module):
                     key=padded_roped_key.transpose(2, 1),
                     value=padded_v.transpose(2, 1),
                     block_mask=block_mask
-                )[:, :, :-padded_length].transpose(2, 1)
+                )[:, :, :s].transpose(2, 1)
             
         else:
             current_end = current_start_frame * frame_seqlen + roped_query.shape[1]
@@ -774,7 +774,12 @@ class CausalWanModel(ModelMixin, ConfigMixin):
 
         # Construct blockwise causal attn mask
         # don't construct mask when using Monarch
-        if self.block_mask is None and not self.enable_monarch:
+        mask_key = (tuple(x.shape[2:]), self.num_frame_per_block,
+                    self.local_attn_size, self.independent_first_frame, device)
+        if not self.enable_monarch and (
+            self.block_mask is None or getattr(self, "_block_mask_key", None) != mask_key
+        ):
+            self._block_mask_key = mask_key
             if self.independent_first_frame:
                 self.block_mask = self._prepare_blockwise_causal_attn_mask_i2v(
                     device, num_frames=x.shape[2],
@@ -825,7 +830,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         # arguments
         kwargs = dict(
             e=e0,
-            grid_sizes=grid_size,
+            grid_size=grid_size,
             context=context,
             context_lens=context_lens,
             block_mask=self.block_mask,

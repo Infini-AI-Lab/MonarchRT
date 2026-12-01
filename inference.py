@@ -8,7 +8,6 @@ from torchvision.io import write_video
 from einops import rearrange
 import torch.distributed as dist
 from torch.utils.data import DataLoader, SequentialSampler
-from torch.utils.data.distributed import DistributedSampler
 
 from pipeline import (
     CausalDiffusionInferencePipeline,
@@ -18,6 +17,7 @@ from pipeline import (
 )
 from utils.dataset import TextDataset, TextImagePairDataset
 from utils.misc import set_seed
+from utils.checkpoint import load_generator_state
 from utils.memory import gpu, get_cuda_free_memory_gb, DynamicSwapInstaller
 
 parser = argparse.ArgumentParser()
@@ -27,7 +27,7 @@ parser.add_argument("--data_path", type=str, help="Path to the dataset")
 parser.add_argument("--extended_prompt_path", type=str, help="Path to the extended prompt")
 parser.add_argument("--output_folder", type=str, help="Output folder")
 parser.add_argument("--num_output_frames", type=int, default=21,
-                    help="Number of overlap frames between sliding windows")
+                    help="Number of latent frames (21 produces 81 video frames)")
 parser.add_argument("--i2v", action="store_true", help="Whether to perform I2V (or T2V by default)")
 parser.add_argument("--use_ema", action="store_true", help="Whether to use EMA parameters")
 parser.add_argument("--seed", type=int, default=0, help="Random seed")
@@ -45,11 +45,13 @@ if "LOCAL_RANK" in os.environ:
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
     world_size = dist.get_world_size()
-    set_seed(args.seed + local_rank)
+    global_rank = dist.get_rank()
+    set_seed(args.seed + global_rank)
 else:
     device = torch.device("cuda")
     local_rank = 0
     world_size = 1
+    global_rank = 0
     set_seed(args.seed)
 
 print(f'Free VRAM {get_cuda_free_memory_gb(gpu)} GB')
@@ -70,14 +72,9 @@ else:
     pipeline = CausalDiffusionInferencePipeline(config, device=device) if config.causal else BidirectionalDiffusionInferencePipeline(config, device=device)
 
 if args.checkpoint_path:
-    if args.checkpoint_path.endswith(".safetensors"):
-        from safetensors.torch import load_file
-        state_dict = load_file(args.checkpoint_path, device="cpu")
-        state_dict = {f"model.{k}" : v for k, v in state_dict.items()}
-    else:
-        state_dict = torch.load(args.checkpoint_path, map_location="cpu")
-        state_dict = state_dict['generator' if not args.use_ema else 'generator_ema']
-        pipeline.generator.load_state_dict(state_dict)
+    state_dict = load_generator_state(
+        args.checkpoint_path, use_ema=args.use_ema, require_ema=args.use_ema)
+    pipeline.generator.load_state_dict(state_dict, strict=True)
 
 pipeline = pipeline.to(dtype=torch.bfloat16)
 if low_memory:
@@ -111,7 +108,7 @@ num_prompts = len(dataset)
 print(f"Number of prompts: {num_prompts}")
 
 if dist.is_initialized():
-    sampler = DistributedSampler(dataset, shuffle=False, drop_last=True)
+    sampler = list(range(global_rank, len(dataset), world_size))
 else:
     sampler = SequentialSampler(dataset)
 dataloader = DataLoader(dataset, batch_size=1, sampler=sampler, num_workers=0, drop_last=False)

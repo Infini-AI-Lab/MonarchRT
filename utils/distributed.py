@@ -59,6 +59,13 @@ def fsdp_wrap(module, sharding_strategy="full", mixed_precision=False, wrap_stra
         "no_shard": ShardingStrategy.NO_SHARD,
     }[sharding_strategy]
 
+    if device_mesh is not None and device_mesh.ndim == 2 and sharding_strategy not in (
+        ShardingStrategy.HYBRID_SHARD, ShardingStrategy._HYBRID_SHARD_ZERO2
+    ):
+        # Full sharding spans all ranks; FSDP expects a 1-D mesh here.
+        from torch.distributed.device_mesh import init_device_mesh
+        device_mesh = init_device_mesh("cuda", (dist.get_world_size(),))
+
     module = FSDP(
         module,
         auto_wrap_policy=auto_wrap_policy,

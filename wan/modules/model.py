@@ -10,7 +10,7 @@ from flashinfer.norm import rmsnorm
 from flashinfer.rope import apply_rope_with_cos_sin_cache_inplace
 
 from .attention import flash_attention
-from .monarch_attn import monarch_attn
+from monarch_rt import monarch_attn
 
 __all__ = ['WanModel']
 
@@ -61,28 +61,27 @@ def apply_rope_video_tokens(
     B, S, H, D = q.shape
 
     if torch.is_grad_enabled() or q.requires_grad or k.requires_grad:
+        half = D // 2
         gathered = cos_sin_cache.index_select(0, positions)
-        cos = gathered[:, :D].to(dtype=q.dtype).view(B*S, 1, D)
-        sin = gathered[:, D:].to(dtype=q.dtype).view(B*S, 1, D)
+        cos = gathered[:, :half].reshape(B*S, 1, half)
+        sin = gathered[:, half:].reshape(B*S, 1, half)
 
-        q_ = q.reshape(B*S, H, D)
-        k_ = k.reshape(B*S, H, D)
+        q_ = q.float().reshape(B*S, H, D)
+        k_ = k.float().reshape(B*S, H, D)
 
         if is_neox:
             half = D // 2
             q1, q2 = q_[..., :half], q_[..., half:]
             k1, k2 = k_[..., :half], k_[..., half:]
-            cos1, sin1 = cos[..., :half], sin[..., :half]
-            q_out = torch.cat([q1 * cos1 - q2 * sin1, q1 * sin1 + q2 * cos1], dim=-1)
-            k_out = torch.cat([k1 * cos1 - k2 * sin1, k1 * sin1 + k2 * cos1], dim=-1)
+            q_out = torch.cat([q1 * cos - q2 * sin, q1 * sin + q2 * cos], dim=-1)
+            k_out = torch.cat([k1 * cos - k2 * sin, k1 * sin + k2 * cos], dim=-1)
         else:
             q_even, q_odd = q_[..., ::2], q_[..., 1::2]
             k_even, k_odd = k_[..., ::2], k_[..., 1::2]
-            cosh, sinh = cos[..., ::2], sin[..., ::2]
-            q_out = torch.stack([q_even * cosh - q_odd * sinh, q_even * sinh + q_odd * cosh], dim=-1).flatten(-2)
-            k_out = torch.stack([k_even * cosh - k_odd * sinh, k_even * sinh + k_odd * cosh], dim=-1).flatten(-2)
+            q_out = torch.stack([q_even * cos - q_odd * sin, q_even * sin + q_odd * cos], dim=-1).flatten(-2)
+            k_out = torch.stack([k_even * cos - k_odd * sin, k_even * sin + k_odd * cos], dim=-1).flatten(-2)
 
-        return q_out.view(B, S, H, D), k_out.view(B, S, H, D)
+        return q_out.to(q.dtype).reshape(B, S, H, D), k_out.to(k.dtype).reshape(B, S, H, D)
 
     q2 = q.reshape(B * S, H * D).contiguous()
     k2 = k.reshape(B * S, H * D).contiguous()
@@ -169,7 +168,7 @@ class WanSelfAttention(nn.Module):
 
         # query, key, value function
         def qkv_fn(x):
-            if torch.is_grad_enabled() or x.requires_grad:
+            if torch.is_grad_enabled() or x.requires_grad or not self.qk_norm:
                 q = self.norm_q(self.q(x)).view(b, s, n, d)
                 k = self.norm_k(self.k(x)).view(b, s, n, d)
             else:
@@ -768,7 +767,7 @@ class WanModel(ModelMixin, ConfigMixin):
         # arguments
         kwargs = dict(
             e=e0,
-            grid_sizes=grid_size,
+            grid_size=grid_size,
             context=context,
             context_lens=context_lens,
             rope_cache=rope_cache)
@@ -893,12 +892,15 @@ class WanModel(ModelMixin, ConfigMixin):
             context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
             context = torch.concat([context_clip, context], dim=1)
 
+        rope_cache = build_cos_sin_cache_3d(
+            self.freqs_t, self.freqs_h, self.freqs_w, *grid_size, x.shape[0], device=device)
         # arguments
         kwargs = dict(
             e=e0,
-            grid_sizes=grid_size,
+            grid_size=grid_size,
             context=context,
-            context_lens=context_lens)
+            context_lens=context_lens,
+            rope_cache=rope_cache)
 
         def create_custom_forward(module):
             def custom_forward(*inputs, **kwargs):

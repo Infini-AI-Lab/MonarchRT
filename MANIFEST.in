@@ -1,0 +1,2 @@
+recursive-include monarch_rt/csrc *.cu
+recursive-include tests *.py

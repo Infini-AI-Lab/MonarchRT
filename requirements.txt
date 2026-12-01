@@ -38,3 +38,4 @@ flask
 flask-socketio
 torchao
 flashinfer-python
+ninja

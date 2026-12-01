@@ -5,6 +5,7 @@ import torch
 from wan.utils.fm_solvers import FlowDPMSolverMultistepScheduler, get_sampling_sigmas, retrieve_timesteps
 from wan.utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
 from utils.wan_wrapper import WanDiffusionWrapper, WanTextEncoder, WanVAEWrapper
+from utils.memory import get_cuda_free_memory_gb, move_model_to_device_with_memory_preservation
 
 class CausalDiffusionInferencePipeline(torch.nn.Module):
     def __init__(
@@ -61,6 +62,7 @@ class CausalDiffusionInferencePipeline(torch.nn.Module):
         text_prompts: List[str],
         initial_latent: Optional[torch.Tensor] = None,
         return_latents: bool = False,
+        low_memory: bool = False,
     ) -> torch.Tensor:
         """
         Perform inference on the given noise and text prompts.
@@ -95,6 +97,10 @@ class CausalDiffusionInferencePipeline(torch.nn.Module):
         unconditional_dict = self.text_encoder(
             text_prompts=[self.args.negative_prompt] * len(text_prompts)
         )
+        if low_memory:
+            preserved = get_cuda_free_memory_gb(noise.device) + 5
+            move_model_to_device_with_memory_preservation(
+                self.text_encoder, target_device=noise.device, preserved_memory_gb=preserved)
 
         output = torch.zeros(
             [batch_size, num_output_frames, num_channels, height, width],

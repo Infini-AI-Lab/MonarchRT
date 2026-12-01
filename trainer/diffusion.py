@@ -1,7 +1,6 @@
 from contextlib import contextmanager
 import copy
 import gc
-import glob
 import logging
 import numpy as np
 import time
@@ -17,7 +16,8 @@ from torch.distributed.checkpoint.state_dict import get_model_state_dict, StateD
 from torch.distributed.device_mesh import init_device_mesh
 from torchvision.io import write_video
 
-from safetensors.torch import load_file
+from utils.checkpoint import load_generator_state
+from utils.training import gradient_accumulation_steps
 
 from model import CausalDiffusion
 from pipeline import CausalInferencePipeline, CausalDiffusionInferencePipeline, BidirectionalInferencePipeline, BidirectionalDiffusionInferencePipeline
@@ -38,6 +38,7 @@ class Trainer:
         self.global_rank = dist.get_rank()
         self.world_size = dist.get_world_size()
         self.local_rank = int(os.environ["LOCAL_RANK"])
+        self.accumulation_steps = gradient_accumulation_steps(config, self.world_size)
 
         self.dtype = torch.bfloat16 if config.mixed_precision else torch.float32
         self.device = torch.cuda.current_device()
@@ -128,53 +129,21 @@ class Trainer:
             dataset,
             batch_size=config.batch_size,
             sampler=sampler,
-            num_workers=8)
+            num_workers=8,
+            drop_last=True)
 
         if self.global_rank == 0:
             print("DATASET SIZE %d" % len(dataset))
         self.dataloader = cycle(dataloader)
 
-        rename_param = (
-            lambda name: name.replace("_fsdp_wrapped_module.", "")
-            .replace("_checkpoint_wrapped_module.", "")
-            .replace("_orig_mod.", "")
-        )
-
-        ##############################################################################################################
-        # 7. (If resuming) Load the model and optimizer, lr_scheduler, ema's statedicts
-
         if getattr(config, "generator_ckpt", False):
             print(f"Loading pretrained generator from {config.generator_ckpt}")
-            if os.path.isdir(config.generator_ckpt):
-                shard_paths = sorted(glob.glob(os.path.join(config.generator_ckpt, "*.safetensors")))
-                if not shard_paths:
-                    raise ValueError(
-                        f"Checkpoint directory {config.generator_ckpt} contains no .safetensors files."
-                    )
-                state_dict = {}
-                for shard_path in shard_paths:
-                    print(f"  Loading shard: {os.path.basename(shard_path)}")
-                    shard_state = load_file(shard_path, device="cpu")
-                    state_dict.update(shard_state)
-                state_dict = {f"model.{k}" : v for k, v in state_dict.items()}
-            elif config.generator_ckpt.endswith(".safetensors"):
-                state_dict = load_file(config.generator_ckpt, device="cpu")
-                state_dict = {f"model.{k}" : v for k, v in state_dict.items()}
-            else:
-                state_dict = torch.load(config.generator_ckpt, map_location="cpu")
-
-            if getattr(config, "init_ema", False) and "generator_ema" in state_dict:
-                state_dict = state_dict["generator_ema"]
-            elif "generator" in state_dict:
-                state_dict = state_dict["generator"]
-            elif "model" in state_dict:
-                state_dict = state_dict["model"]
-            state_dict = {rename_param(k): v for k, v in state_dict.items()}
-            self.model.generator.load_state_dict(
-                state_dict, strict=True
-            )
-
-        ##############################################################################################################
+            state_dict = load_generator_state(
+                config.generator_ckpt, use_ema=getattr(config, "init_ema", False))
+            self.model.generator.load_state_dict(state_dict, strict=True)
+        # The EMA replica was created before checkpoint loading.
+        if self.generator_ema is not None:
+            self.generator_ema.copy_(self.model.generator)
 
         self.max_grad_norm = 10.0
         self.previous_time = None
@@ -230,7 +199,7 @@ class Trainer:
         if self.is_main_process:
             print(f"[DCP] Saved sharded generator checkpoint to {ckpt_dir}")
 
-    def train_one_step(self, batch):
+    def _compute_generator_loss(self, batch):
         if self.step % 20 == 0:
             torch.cuda.empty_cache()
 
@@ -273,12 +242,20 @@ class Trainer:
             clean_latent=clean_latent,
             initial_latent=image_latent
         )
-        self.generator_optimizer.zero_grad()
-        generator_loss.backward()
+        return generator_loss
+
+    def train_one_step(self, batch):
+        self.generator_optimizer.zero_grad(set_to_none=True)
+        mean_loss = torch.zeros((), device=self.device)
+        for microstep in range(self.accumulation_steps):
+            microbatch = batch if microstep == 0 else next(self.dataloader)
+            generator_loss = self._compute_generator_loss(microbatch)
+            (generator_loss / self.accumulation_steps).backward()
+            mean_loss += generator_loss.detach() / self.accumulation_steps
         generator_grad_norm = self.model.generator.clip_grad_norm_(
             self.max_grad_norm)
         self.generator_optimizer.step()
-        if self.generator_ema is not None:
+        if self.generator_ema is not None and self.step >= self.config.ema_start_step:
             self.generator_ema.update(self.model.generator)
 
         # Increment the step since we finished gradient update
@@ -289,7 +266,7 @@ class Trainer:
             self.generator_ema.copy_(self.model.generator)
 
         wandb_loss_dict = {
-            "generator_loss": generator_loss.item(),
+            "generator_loss": mean_loss.item(),
             "generator_grad_norm": generator_grad_norm.item(),
         }
 
@@ -324,14 +301,22 @@ class Trainer:
             return
 
         backup = self.model.generator
+        pipeline_backup = self.val_pipeline.generator
         self.model.generator = self.generator_ema.ema_model
+        self.val_pipeline.generator = self.generator_ema.ema_model
 
         try:
             yield True
         finally:
             self.model.generator = backup
+            self.val_pipeline.generator = pipeline_backup
 
     def run_validation(self, label="validation_videos", prompts=None, samples=1, upload=True):
+        prompts = prompts if prompts is not None else self.val_prompts
+        if not prompts:
+            return
+        upload = upload and not self.disable_wandb
+        was_training = self.model.generator.training
         with torch.no_grad():
             self.model.generator.eval()
             prompts = prompts if prompts is not None else self.val_prompts
@@ -378,16 +363,18 @@ class Trainer:
                     send_object(local_prompts, dst=0, world_size=self.world_size, global_rank=self.global_rank, pg=self.cpu_group)
                     send_object(validation, dst=0, world_size=self.world_size, global_rank=self.global_rank, pg=self.cpu_group)
 
-        self.model.generator.train()
+        self.model.generator.train(was_training)
         barrier()
 
     def train(self):
         start_step = self.step
 
-        while self.step <= self.config.num_training_iters:
-            if self.step % self.config.validate_iters == 0 and not (self.disable_wandb or self.val_prompts is None):
+        while self.step < self.config.num_training_iters:
+            if (not self.config.no_visualize and self.val_prompts
+                    and self.config.validate_iters > 0
+                    and self.step % self.config.validate_iters == 0):
                 self.run_validation()
-                if self.generator_ema is not None and self.step > self.config.ema_start_step:
+                if self.generator_ema is not None and self.step >= self.config.ema_start_step:
                     with self.use_generator_ema():
                         self.run_validation("validation_videos_ema")
 

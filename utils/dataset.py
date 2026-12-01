@@ -227,6 +227,12 @@ class TextImagePairDataset(Dataset):
 
 
 def cycle(dl):
+    if len(dl) == 0:
+        raise ValueError("Training dataloader is empty; check dataset size and batch/world size")
+    epoch = 0
     while True:
+        if hasattr(dl.sampler, "set_epoch"):
+            dl.sampler.set_epoch(epoch)
         for data in dl:
             yield data
+        epoch += 1

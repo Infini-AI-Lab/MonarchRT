@@ -38,9 +38,12 @@ def main():
         trainer = DiffusionTrainer(config)
     elif config.trainer == "score_distillation":
         trainer = ScoreDistillationTrainer(config)
+    else:
+        raise ValueError(f"Unknown trainer: {config.trainer}")
     trainer.train()
 
-    wandb.finish()
+    if not config.disable_wandb:
+        wandb.finish()
 
 
 if __name__ == "__main__":
